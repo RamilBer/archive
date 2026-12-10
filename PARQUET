@@ -1,0 +1,201 @@
+ИНСТРУКЦИЯ: АРХИВАЦИЯ POSTGRESQL -> PARQUET (COLD STORAGE)
+================================================================================
+Цель: Автоматический перенос данных за прошлый месяц в архивные файлы,
+подключение их как Foreign Table и удаление старых партиций.
+Таблицы: app_edrp.ttfiles и app_edrp.gprs
+================================================================================
+
+--------------------------------------------------------------------------------
+ШАГ 1. НАСТРОЙКА СЕРВЕРА (LINUX)
+Выполнять под root или sudo
+--------------------------------------------------------------------------------
+
+1. Скачивание и установка pg2parquet
+   curl -LO https://github.com/exasol/pg2parquet/releases/latest/download/pg2parquet-linux-x86_64.tar.gz
+   tar -xzvf pg2parquet-linux-x86_64.tar.gz
+   mv pg2parquet /usr/bin/
+   chmod +x /usr/bin/pg2parquet
+
+2. Подготовка папки для архивов
+   mkdir -p /edrp_db/TT
+   chown -R postgres:postgres /edrp_db/TT
+   chmod 750 /edrp_db/TT
+
+3. Установка расширения (пример для RHEL/CentOS и PG 15)
+   dnf install postgresql15-parquet_fdw
+
+--------------------------------------------------------------------------------
+ШАГ 2. НАСТРОЙКА БАЗЫ ДАННЫХ (SQL)
+Выполнять под суперпользователем (postgres)
+--------------------------------------------------------------------------------
+
+-- Включаем расширение и даем права
+CREATE EXTENSION IF NOT EXISTS parquet_fdw;
+CREATE SERVER IF NOT EXISTS parquet_server FOREIGN DATA WRAPPER parquet_fdw;
+GRANT USAGE ON FOREIGN SERVER parquet_server TO app_edrp;
+
+--------------------------------------------------------------------------------
+ШАГ 3. ПРОЦЕДУРА ДЛЯ TTFILES
+Логика: Цикл по дням, удаление партиций вида y2025m11
+--------------------------------------------------------------------------------
+
+CREATE OR REPLACE PROCEDURE app_edrp.archive_monthly_process_by_days()
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    -- !!! ВПИШИТЕ ПАРОЛЬ НИЖЕ !!!
+    v_password     text := 'ВАШ_ПАРОЛЬ_ТУТ'; 
+    v_db_host      text := '10.96.40.65';
+    v_export_dir   text := '/edrp_db/TT';
+    v_schema       text := 'app_edrp';
+    v_table        text := 'ttfiles';
+    v_owner        text := 'app_edrp';
+    
+    v_month_start date; v_month_end date; v_curr_date date; v_next_date date;
+    v_parquet_file text; v_cmd text; v_suffix text; v_ft_name text;
+    v_file_size bigint; v_part_name text; v_files_list text := '';
+BEGIN
+    -- Диапазон: Прошлый месяц
+    v_month_start := date_trunc('month', current_date - interval '1 month');
+    v_month_end   := date_trunc('month', current_date);
+    v_suffix      := to_char(v_month_start, 'YYYY_MM');
+    v_ft_name     := v_table || '_archive_' || v_suffix;
+
+    RAISE NOTICE '=== TTFILES: Архивация за % ===', v_suffix;
+
+    -- 1. ЭКСПОРТ (Цикл по дням)
+    v_curr_date := v_month_start;
+    WHILE v_curr_date < v_month_end LOOP
+        v_next_date := v_curr_date + interval '1 day';
+        v_parquet_file := v_export_dir || '/archive_' || to_char(v_curr_date, 'YYYY_MM_DD') || '.parquet';
+        
+        v_cmd := format(
+            'PGPASSWORD=%L /usr/bin/pg2parquet export --host %s --dbname %s --user postgres --output-file %s --query "SELECT * FROM %I.%I WHERE dt >= %L AND dt < %L"',
+            v_password, v_db_host, current_database(), v_parquet_file, v_schema, v_table, v_curr_date, v_next_date
+        );
+        EXECUTE format('COPY (SELECT 1) TO PROGRAM %L', v_cmd);
+        
+        SELECT size INTO v_file_size FROM pg_stat_file(v_parquet_file, true);
+        IF v_file_size IS NOT NULL AND v_file_size > 1000 THEN
+            v_files_list := v_files_list || v_parquet_file || ' ';
+        END IF;
+        v_curr_date := v_next_date;
+    END LOOP;
+
+    -- 2. ВНЕШНЯЯ ТАБЛИЦА
+    IF v_files_list <> '' THEN
+        EXECUTE format('DROP FOREIGN TABLE IF EXISTS %I.%I', v_schema, v_ft_name);
+        EXECUTE format(
+            'CREATE FOREIGN TABLE %I.%I (%s) SERVER parquet_server OPTIONS (filename %L)',
+            v_schema, v_ft_name,
+            (SELECT string_agg(quote_ident(attname) || ' ' || format_type(atttypid, atttypmod), ', ') 
+             FROM pg_attribute WHERE attrelid = (v_schema || '.' || v_table)::regclass AND attnum > 0 AND NOT attisdropped),
+            v_files_list
+        );
+        EXECUTE format('ALTER FOREIGN TABLE %I.%I OWNER TO %I', v_schema, v_ft_name, v_owner);
+    ELSE
+        RAISE EXCEPTION 'Файлы не созданы.';
+    END IF;
+
+    -- 3. УДАЛЕНИЕ ПАРТИЦИИ
+    SELECT c.relname INTO v_part_name FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_class p ON p.oid = i.inhparent
+    WHERE p.oid = (v_schema || '.' || v_table)::regclass 
+      AND (c.relname LIKE '%' || v_suffix || '%' OR c.relname LIKE '%' || to_char(v_month_start, 'YYYY"m"MM') || '%');
+
+    IF v_part_name IS NOT NULL THEN
+        RAISE NOTICE 'Удаляем партицию: %', v_part_name;
+        EXECUTE format('ALTER TABLE %I.%I DETACH PARTITION %I.%I', v_schema, v_table, v_schema, v_part_name);
+        EXECUTE format('DROP TABLE %I.%I', v_schema, v_part_name);
+    END IF;
+END;
+$$;
+
+--------------------------------------------------------------------------------
+ШАГ 4. ПРОЦЕДУРА ДЛЯ GPRS
+Логика: Цикл по дням, удаление партиций вида p20251101
+--------------------------------------------------------------------------------
+
+CREATE OR REPLACE PROCEDURE app_edrp.archive_gprs_monthly_process_by_days()
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    -- !!! ВПИШИТЕ ПАРОЛЬ НИЖЕ !!!
+    v_password     text := 'ВАШ_ПАРОЛЬ_ТУТ';
+    v_db_host      text := '10.96.40.65';
+    v_export_dir   text := '/edrp_db/TT';
+    v_schema       text := 'app_edrp';
+    v_table        text := 'gprs';
+    v_owner        text := 'app_edrp';
+    
+    v_month_start date; v_month_end date; v_curr_date date; v_next_date date;
+    v_parquet_file text; v_cmd text; v_suffix text; v_ft_name text;
+    v_file_size bigint; v_part_name text; v_files_list text := '';
+BEGIN
+    v_month_start := date_trunc('month', current_date - interval '1 month');
+    v_month_end   := date_trunc('month', current_date);
+    v_suffix      := to_char(v_month_start, 'YYYY_MM');
+    v_ft_name     := v_table || '_archive_' || v_suffix;
+
+    RAISE NOTICE '=== GPRS: Архивация за % ===', v_suffix;
+
+    -- 1. ЭКСПОРТ
+    v_curr_date := v_month_start;
+    WHILE v_curr_date < v_month_end LOOP
+        v_next_date := v_curr_date + interval '1 day';
+        v_parquet_file := v_export_dir || '/' || v_table || '_archive_' || to_char(v_curr_date, 'YYYY_MM_DD') || '.parquet';
+        
+        v_cmd := format(
+            'PGPASSWORD=%L /usr/bin/pg2parquet export --host %s --dbname %s --user postgres --output-file %s --query "SELECT * FROM %I.%I WHERE dt >= %L AND dt < %L"',
+            v_password, v_db_host, current_database(), v_parquet_file, v_schema, v_table, v_curr_date, v_next_date
+        );
+        EXECUTE format('COPY (SELECT 1) TO PROGRAM %L', v_cmd);
+        
+        SELECT size INTO v_file_size FROM pg_stat_file(v_parquet_file, true);
+        IF v_file_size IS NOT NULL AND v_file_size > 1000 THEN
+            v_files_list := v_files_list || v_parquet_file || ' ';
+        END IF;
+        v_curr_date := v_next_date;
+    END LOOP;
+
+    -- 2. ВНЕШНЯЯ ТАБЛИЦА
+    IF v_files_list <> '' THEN
+        EXECUTE format('DROP FOREIGN TABLE IF EXISTS %I.%I', v_schema, v_ft_name);
+        EXECUTE format(
+            'CREATE FOREIGN TABLE %I.%I (%s) SERVER parquet_server OPTIONS (filename %L)',
+            v_schema, v_ft_name,
+            (SELECT string_agg(quote_ident(attname) || ' ' || format_type(atttypid, atttypmod), ', ') 
+             FROM pg_attribute WHERE attrelid = (v_schema || '.' || v_table)::regclass AND attnum > 0 AND NOT attisdropped),
+            v_files_list
+        );
+        EXECUTE format('ALTER FOREIGN TABLE %I.%I OWNER TO %I', v_schema, v_ft_name, v_owner);
+    ELSE
+        RAISE EXCEPTION 'Файлы не созданы.';
+    END IF;
+
+    -- 3. УДАЛЕНИЕ ПАРТИЦИИ
+    SELECT c.relname INTO v_part_name FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_class p ON p.oid = i.inhparent
+    WHERE p.oid = (v_schema || '.' || v_table)::regclass 
+      AND (c.relname LIKE '%' || to_char(v_month_start, 'pYYYYMMDD') || '%' OR c.relname LIKE '%' || to_char(v_month_start, 'YYYY"m"MM') || '%');
+
+    IF v_part_name IS NOT NULL THEN
+        RAISE NOTICE 'Удаляем партицию: %', v_part_name;
+        EXECUTE format('ALTER TABLE %I.%I DETACH PARTITION %I.%I', v_schema, v_table, v_schema, v_part_name);
+        EXECUTE format('DROP TABLE %I.%I', v_schema, v_part_name);
+    END IF;
+END;
+$$;
+
+--------------------------------------------------------------------------------
+ШАГ 5. РАСПИСАНИЕ (ВЫБРАТЬ ОДИН ВАРИАНТ)
+Запуск 7-го числа каждого месяца
+--------------------------------------------------------------------------------
+
+ВАРИАНТ А: Через pg_cron (внутри базы)
+SELECT cron.schedule('ttfiles_arch_7th', '0 3 7 * *', 'CALL app_edrp.archive_monthly_process_by_days()');
+SELECT cron.schedule('gprs_arch_7th',    '0 5 7 * *', 'CALL app_edrp.archive_gprs_monthly_process_by_days()');
+
+ВАРИАНТ Б: Через Linux Crontab (команда crontab -e -u postgres)
+# ttfiles в 03:00
+0 3 7 * * /usr/bin/psql -h 10.96.40.65 -U postgres -d edrp_pg -c "CALL app_edrp.archive_monthly_process_by_days();" >> /var/log/pg_archive_tt.log 2>&1
+# gprs в 05:00
+0 5 7 * * /usr/bin/psql -h 10.96.40.65 -U postgres -d edrp_pg -c "CALL app_edrp.archive_gprs_monthly_process_by_days();" >> /var/log/pg_archive_gprs.log 2>&1
